@@ -589,6 +589,7 @@ public:
 		Node *assign_expression = nullptr;
 		Node *call_expression = nullptr;
 		bool has_swizzling_duplicates = false;
+		uint32_t size = 0U;
 
 		virtual DataType get_datatype() const override { return call_expression ? call_expression->get_datatype() : datatype; }
 		virtual String get_datatype_name() const override { return call_expression ? call_expression->get_datatype_name() : String(struct_name); }
@@ -601,8 +602,17 @@ public:
 
 	struct StructNode : public Node {
 		List<MemberNode *> members;
+		uint32_t size = 0U;
+		TkPos pos;
+		bool validated = false;
 		StructNode() :
 				Node(NODE_TYPE_STRUCT) {}
+
+		struct MemberNodeSizeComparator {
+			bool operator()(const MemberNode *p_left, const MemberNode *p_right) const {
+				return p_left->size > p_right->size || p_left->array_size < p_right->array_size;
+			}
+		};
 	};
 
 	struct ShaderNode : public Node {
@@ -706,6 +716,7 @@ public:
 			int texture_order = 0;
 			int texture_binding = 0;
 			DataType type = TYPE_VOID;
+			String struct_name;
 			DataPrecision precision = PRECISION_DEFAULT;
 			int array_size = 0;
 			Vector<Scalar> default_value;
@@ -719,11 +730,29 @@ public:
 			uint32_t property_usage = PROPERTY_USAGE_DEFAULT;
 			int instance_index = 0;
 			String group;
+			uint32_t comp_count = 0U;
 
 			_FORCE_INLINE_ bool is_texture() const {
 				// Order is assigned to -1 for texture uniforms.
 				return order < 0;
 			}
+
+			struct Member {
+				StringName name;
+				DataType type = TYPE_VOID;
+				String struct_name;
+				int array_size = 0;
+				List<Member> members;
+				uint32_t comp_count = 0U;
+
+				Member() {}
+
+				Member(const StringName &p_name, DataType p_type, const String &p_struct_name, int p_array_size) :
+						name(p_name), type(p_type), struct_name(p_struct_name), array_size(p_array_size) {
+				}
+			};
+
+			List<Member> members;
 
 			Uniform() {
 				hint_range[0] = 0.0f;
@@ -1244,6 +1273,10 @@ private:
 	Error _parse_block(BlockNode *p_block, const FunctionInfo &p_function_info, bool p_just_one = false, bool p_can_break = false, bool p_can_continue = false);
 	String _get_shader_type_list(const HashSet<String> &p_shader_types) const;
 	String _get_qualifier_str(ArgumentQualifier p_qualifier) const;
+
+	Error _validate_uniform_struct(StructNode *p_struct);
+	void _parse_uniform_member(ShaderNode::Uniform::Member &p_member, const StringName &p_struct_name);
+	Error _parse_uniform_struct_initializer(Node *p_current, const ShaderNode::Uniform::Member &p_member, Scalar *p_default_value, uint32_t &r_offset);
 
 	bool _parse_numeric_constant_expression(const FunctionInfo &p_function_info, float &r_constant);
 	Error _parse_shader(const HashMap<StringName, FunctionInfo> &p_functions, const Vector<ModeInfo> &p_render_modes, const Vector<ModeInfo> &p_stencil_modes, const HashSet<String> &p_shader_types);

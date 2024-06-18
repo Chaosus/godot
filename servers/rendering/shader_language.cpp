@@ -1542,8 +1542,14 @@ bool ShaderLanguage::_find_identifier(const BlockNode *p_block, bool p_allow_rea
 	}
 
 	if (shader->uniforms.has(p_identifier)) {
+		if (r_is_const) {
+			*r_is_const = true;
+		}
 		if (r_data_type) {
 			*r_data_type = shader->uniforms[p_identifier].type;
+		}
+		if (r_struct_name) {
+			*r_struct_name = shader->uniforms[p_identifier].struct_name;
 		}
 		if (r_array_size) {
 			*r_array_size = shader->uniforms[p_identifier].array_size;
@@ -4751,6 +4757,8 @@ Variant ShaderLanguage::constant_value_to_variant(const Vector<Scalar> &p_value,
 				break;
 			case ShaderLanguage::TYPE_MAX:
 				break;
+			default: {
+			} break;
 		}
 		return value;
 	}
@@ -5268,7 +5276,13 @@ PropertyInfo ShaderLanguage::uniform_to_property_info(const ShaderNode::Uniform 
 			}
 		} break;
 		case ShaderLanguage::TYPE_STRUCT: {
-			// FIXME: Implement this.
+			if (p_uniform.array_size > 0) {
+				pi.type = Variant::ARRAY;
+				pi.hint = PROPERTY_HINT_ARRAY_TYPE;
+				pi.hint_string = "Dictionary";
+			} else {
+				pi.type = Variant::DICTIONARY;
+			}
 		} break;
 		case ShaderLanguage::TYPE_MAX:
 			break;
@@ -9280,6 +9294,61 @@ Error ShaderLanguage::_validate_precision(DataType p_type, DataPrecision p_preci
 	return OK;
 }
 
+Error ShaderLanguage::_validate_uniform_struct(StructNode *p_struct) {
+	for (const MemberNode *mn : p_struct->members) {
+		if (mn->datatype == TYPE_STRUCT) {
+			if (_validate_uniform_struct(shader->structs[mn->struct_name].shader_struct) != OK) {
+				return FAILED;
+			}
+		}
+	}
+
+	if (!p_struct->validated) {
+		p_struct->members.sort_custom<StructNode::MemberNodeSizeComparator>();
+		p_struct->validated = true;
+	}
+
+	return OK;
+}
+
+void ShaderLanguage::_parse_uniform_member(ShaderNode::Uniform::Member &p_member, const StringName &p_struct_name) {
+	for (const MemberNode *mn : shader->structs[p_struct_name].shader_struct->members) {
+		ShaderNode::Uniform::Member member = ShaderNode::Uniform::Member(mn->name, mn->datatype, mn->struct_name, mn->array_size);
+
+		if (mn->datatype == TYPE_STRUCT) {
+			_parse_uniform_member(member, mn->struct_name);
+		} else {
+			member.comp_count += (get_datatype_size(mn->datatype) / 4) * MAX(1, mn->array_size);
+		}
+
+		p_member.comp_count += member.comp_count;
+		p_member.members.push_back(member);
+	}
+}
+
+Error ShaderLanguage::_parse_uniform_struct_initializer(Node *p_current, const ShaderNode::Uniform::Member &p_member, Scalar *p_data, uint32_t &r_offset) {
+	if (p_current->type == Node::NODE_TYPE_OPERATOR) { // sub-struct initializer
+		OperatorNode *op = static_cast<OperatorNode *>(p_current);
+
+		for (int i = 1; i < op->arguments.size(); i++) {
+			if (_parse_uniform_struct_initializer(op->arguments[i], p_member.members.get(i - 1), p_data, r_offset) != OK) {
+				return ERR_PARSE_ERROR;
+			}
+		}
+	} else if (p_current->type == Node::NODE_TYPE_CONSTANT) { // a constant initializer
+		ConstantNode *cn = static_cast<ConstantNode *>(p_current);
+
+		if (!convert_constant(cn, p_member.type, &p_data[r_offset])) {
+			_set_error(vformat(RTR("Can't convert constant to '%s'."), get_datatype_name(p_member.type)));
+			return ERR_PARSE_ERROR;
+		}
+
+		r_offset += (get_datatype_size(p_member.type) / sizeof(Scalar)) * MAX(1, p_member.array_size);
+	}
+
+	return OK;
+}
+
 bool ShaderLanguage::_parse_numeric_constant_expression(const FunctionInfo &p_function_info, float &r_constant) {
 	ShaderLanguage::Node *expr = _parse_and_reduce_expression(nullptr, p_function_info);
 	if (expr == nullptr) {
@@ -9477,6 +9546,7 @@ Error ShaderLanguage::_parse_shader(const HashMap<StringName, FunctionInfo> &p_f
 
 				StructNode *st_node = alloc_node<StructNode>();
 				st.shader_struct = st_node;
+				st_node->pos = _get_tkpos();
 
 				int member_count = 0;
 				HashSet<String> member_names;
@@ -9580,6 +9650,13 @@ Error ShaderLanguage::_parse_shader(const HashMap<StringName, FunctionInfo> &p_f
 								RETURN_IF_ERROR(_parse_array_size(nullptr, constants, true, nullptr, &member->array_size, nullptr));
 								tk = _get_token();
 							}
+
+							if (type == TYPE_STRUCT) {
+								member->size = shader->structs[struct_name].shader_struct->size * MAX(1, member->array_size);
+							} else {
+								member->size = get_datatype_size(type) * MAX(1, member->array_size);
+							}
+							st_node->size += member->size;
 
 							if (!fixed_array_size) {
 								array_size = 0;
@@ -9758,22 +9835,39 @@ Error ShaderLanguage::_parse_shader(const HashMap<StringName, FunctionInfo> &p_f
 #endif // DEBUG_ENABLED
 				}
 
+				StructNode *shader_struct = nullptr;
+				StringName struct_name;
+
 				if (shader->structs.has(tk.text)) {
 					if (is_uniform) {
-						_set_error(vformat(RTR("The '%s' data type is not supported for uniforms."), "struct"));
-						return ERR_PARSE_ERROR;
+						if (uniform_scope == ShaderNode::Uniform::SCOPE_GLOBAL) {
+							_set_error(vformat(RTR("The '%s' qualifier is not supported for uniform structs."), "SCOPE_GLOBAL"));
+							return ERR_PARSE_ERROR;
+						}
+						if (uniform_scope == ShaderNode::Uniform::SCOPE_INSTANCE) {
+							_set_error(vformat(RTR("The '%s' qualifier is not supported for uniform structs."), "SCOPE_INSTANCE"));
+							return ERR_PARSE_ERROR;
+						}
+
+						shader_struct = shader->structs[tk.text].shader_struct;
+						if (_validate_uniform_struct(shader_struct) != OK) {
+							return ERR_PARSE_ERROR;
+						}
+
+						struct_name = tk.text;
+						type = TYPE_STRUCT;
 					} else {
 						_set_error(vformat(RTR("The '%s' data type is not allowed here."), "struct"));
 						return ERR_PARSE_ERROR;
 					}
-				}
+				} else {
+					if (!is_token_datatype(tk.type)) {
+						_set_error(RTR("Expected data type."));
+						return ERR_PARSE_ERROR;
+					}
 
-				if (!is_token_datatype(tk.type)) {
-					_set_error(RTR("Expected data type."));
-					return ERR_PARSE_ERROR;
+					type = get_token_datatype(tk.type);
 				}
-
-				type = get_token_datatype(tk.type);
 
 				if (precision != PRECISION_DEFAULT && _validate_precision(type, precision) != OK) {
 					return ERR_PARSE_ERROR;
@@ -9848,6 +9942,23 @@ Error ShaderLanguage::_parse_shader(const HashMap<StringName, FunctionInfo> &p_f
 					uniform.precision = precision;
 					uniform.array_size = array_size;
 					uniform.group = current_uniform_group_name;
+
+					if (shader_struct != nullptr) {
+						uniform.struct_name = struct_name;
+
+						for (const MemberNode *mn : shader_struct->members) {
+							ShaderNode::Uniform::Member member = ShaderNode::Uniform::Member(mn->name, mn->datatype, mn->struct_name, mn->array_size);
+
+							if (mn->datatype == TYPE_STRUCT) {
+								_parse_uniform_member(member, mn->struct_name);
+							} else {
+								member.comp_count += (get_datatype_size(mn->datatype) / 4) * MAX(1, mn->array_size);
+							}
+
+							uniform.comp_count += member.comp_count;
+							uniform.members.push_back(member);
+						}
+					}
 
 					tk = _get_token();
 					if (tk.type == TK_BRACKET_OPEN) {
@@ -10312,6 +10423,12 @@ Error ShaderLanguage::_parse_shader(const HashMap<StringName, FunctionInfo> &p_f
 					//reset scope for next uniform
 
 					if (tk.type == TK_OP_ASSIGN) {
+						// TODO: Remove when it's ready and all bugs fixed.
+						if (uniform.type == TYPE_STRUCT) {
+							_set_error(RTR("Setting default values to uniform struct is not supported."));
+							return ERR_PARSE_ERROR;
+						}
+
 						if (uniform.array_size > 0) {
 							_set_error(RTR("Setting default values to uniform arrays is not supported."));
 							return ERR_PARSE_ERROR;
@@ -10321,18 +10438,37 @@ Error ShaderLanguage::_parse_shader(const HashMap<StringName, FunctionInfo> &p_f
 						if (!expr) {
 							return ERR_PARSE_ERROR;
 						}
-						if (expr->type != Node::NODE_TYPE_CONSTANT) {
-							_set_error(RTR("Expected constant expression after '='."));
-							return ERR_PARSE_ERROR;
-						}
+						if (uniform.type == TYPE_STRUCT) {
+							if (expr->type == Node::NODE_TYPE_OPERATOR && expr->get_datatype_name() == uniform.struct_name) {
+								uniform.default_value.resize(uniform.comp_count);
 
-						ConstantNode *cn = static_cast<ConstantNode *>(expr);
+								uint32_t offset = 0U;
+								OperatorNode *op = static_cast<OperatorNode *>(expr);
 
-						uniform.default_value.resize(cn->values.size());
+								for (int i = 1; i < op->arguments.size(); i++) {
+									if (_parse_uniform_struct_initializer(op->arguments[i], uniform.members.get(i - 1), uniform.default_value.ptrw(), offset) != OK) {
+										return ERR_PARSE_ERROR;
+									}
+								}
+							} else {
+								_set_error(vformat(RTR("Expected '%s' initializer after '='."), uniform.struct_name));
+								return ERR_PARSE_ERROR;
+							}
+						} else {
+							if (uniform.type == TYPE_STRUCT && expr->type == Node::NODE_TYPE_OPERATOR) {
+							} else if (expr->type != Node::NODE_TYPE_CONSTANT) {
+								_set_error(RTR("Expected constant expression after '='."));
+								return ERR_PARSE_ERROR;
+							}
 
-						if (!convert_constant(cn, uniform.type, uniform.default_value.ptrw())) {
-							_set_error(vformat(RTR("Can't convert constant to '%s'."), get_datatype_name(uniform.type)));
-							return ERR_PARSE_ERROR;
+							ConstantNode *cn = static_cast<ConstantNode *>(expr);
+
+							uniform.default_value.resize(cn->values.size());
+
+							if (!convert_constant(cn, uniform.type, uniform.default_value.ptrw())) {
+								_set_error(vformat(RTR("Can't convert constant to '%s'."), get_datatype_name(uniform.type)));
+								return ERR_PARSE_ERROR;
+							}
 						}
 						tk = _get_token();
 					}
